@@ -9,7 +9,9 @@ from miles_plugins.models.qwen3_8_next.ops.qsa_indexer import (  # noqa: E402
     block_causal_mask,
     compress_keys_by_mean,
     compress_keys_by_mean_packed,
+    get_packed_block_layout,
     packed_block_causal_mask,
+    packed_positions,
 )
 
 RATIO = 4
@@ -99,6 +101,65 @@ def test_layout_block_local_positions_restart_per_sequence():
     expected = torch.cat([torch.arange(-(-length // RATIO)) for length in LENS])
     torch.testing.assert_close(layout.block_local, expected)
     assert layout.num_blocks == sum(-(-length // RATIO) for length in LENS)
+
+
+@pytest.mark.parametrize(
+    "cu_list,expected_pos",
+    [
+        ([0, 2, 2, 5, 9], [0, 1, 0, 1, 2, 0, 1, 2, 3]),
+        ([0, 4, 4], [0, 1, 2, 3]),
+        ([0, 0, 3], [0, 1, 2]),
+        ([0], []),
+    ],
+)
+def test_packed_positions_and_layout_handle_empty_documents(cu_list, expected_pos):
+    cu = torch.tensor(cu_list, dtype=torch.int32)
+    total = len(expected_pos)
+    pos = packed_positions(cu, total)
+    assert pos.tolist() == expected_pos
+
+    layout = PackedBlockLayout(cu, pos, RATIO, cu_seqlens_host=cu_list)
+    layout_no_host = PackedBlockLayout(cu, pos, RATIO)
+    assert layout.num_blocks == layout_no_host.num_blocks
+    torch.testing.assert_close(layout.token_block_start, layout_no_host.token_block_start)
+    torch.testing.assert_close(layout.block_first_token, layout_no_host.block_first_token)
+    torch.testing.assert_close(layout.block_last_token, layout_no_host.block_last_token)
+
+
+def test_get_packed_block_layout_cache_invalidation_and_inference_mode():
+    class _Owner:
+        pass
+
+    owner = _Owner()
+    cu = torch.tensor([0, 4, 8], dtype=torch.int32)
+    l1 = get_packed_block_layout(cu, 8, RATIO, cu_seqlens_host=[0, 4, 8], cache_owner=owner)
+    l2 = get_packed_block_layout(cu, 8, RATIO, cu_seqlens_host=[0, 4, 8], cache_owner=owner)
+    assert l1 is l2
+
+    # In-place mutation increments tensor._version and must invalidate the cache.
+    cu[1] = 3
+    l3 = get_packed_block_layout(cu, 8, RATIO, cache_owner=owner)
+    assert l3 is not l1
+    assert l3.positions.tolist() == [0, 1, 2, 0, 1, 2, 3, 4]
+
+    # Inference mode tensors lack _version and must not raise.
+    with torch.inference_mode():
+        cu_inf = torch.tensor([0, 5, 9], dtype=torch.int32)
+        l_inf = get_packed_block_layout(cu_inf, 9, RATIO, cache_owner=owner)
+        assert l_inf.num_blocks == 3
+        assert l_inf.positions.tolist() == [0, 1, 2, 3, 4, 0, 1, 2, 3]
+
+
+def test_empty_packed_keys_preserve_autograd():
+    cu = torch.tensor([0, 0], dtype=torch.int32)
+    pos = packed_positions(cu, 0)
+    layout = PackedBlockLayout(cu, pos, RATIO, cu_seqlens_host=[0, 0])
+    token_k = torch.empty((0, DIM), dtype=torch.float32, requires_grad=True)
+    out = compress_keys_by_mean_packed(token_k, layout)
+    assert out.shape == (0, DIM)
+    assert out.requires_grad
+    out.sum().backward()
+    assert token_k.grad is not None and token_k.grad.shape == (0, DIM)
 
 
 @pytest.mark.parametrize("lens", [[37, 13], [64, 64], [1, 41]])

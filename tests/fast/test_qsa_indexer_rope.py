@@ -63,3 +63,24 @@ def test_indexer_rope_rotates_position_zero_to_identity():
     x = torch.randn(4, 2, HEAD_DIM).to(torch.bfloat16)
     got = apply_indexer_rope(x, _megatron_rotary_pos_emb(16), torch.zeros(4, dtype=torch.long))
     torch.testing.assert_close(got, x, rtol=0, atol=0)
+
+
+def test_indexer_rope_inference_mode_and_negative_positions():
+    with torch.inference_mode():
+        rope = _megatron_rotary_pos_emb(16)
+        x = torch.randn(4, 2, HEAD_DIM, dtype=torch.bfloat16)
+        pos = torch.tensor([0, 3, -1, 15], dtype=torch.long)
+        got = apply_indexer_rope(x, rope, pos)
+    want = _sglang_reference(x.clone(), torch.tensor([0, 3, 15, 15], dtype=torch.long))
+    torch.testing.assert_close(got, want, rtol=0, atol=0)
+
+
+def test_indexer_rope_differentiable_table_repeated_backward():
+    rope = _megatron_rotary_pos_emb(32).requires_grad_(True)
+    pos = torch.tensor([1, 4, 7, 12], dtype=torch.long)
+    for _ in range(2):
+        x = torch.randn(4, 2, HEAD_DIM, dtype=torch.float32, requires_grad=True)
+        out = apply_indexer_rope(x, rope, pos)
+        out.sum().backward()
+        assert x.grad is not None and rope.grad is not None
+        rope.grad.zero_()
