@@ -1,4 +1,4 @@
-"""Blackwell (SM100/SM103) CuTeDSL host launcher for QSA block-indexed attention.
+"""Hopper (SM90) and Blackwell (SM100/SM103) CuTeDSL host launcher for QSA block-indexed attention.
 
 Compiles once per ``(sm_arch, Hq, Hkv)`` via ``cute.sym_int`` and TVM-FFI for dynamic
 packed THD batches. All policy decisions (such as ``pack4_mode`` and ``pack4_ratio``)
@@ -17,9 +17,9 @@ from torch import Tensor
 
 _CUTEDSL_READY: bool | None = None
 _UNION_CACHE: dict[tuple[int, int], Any] = {}
-_FWD_CACHE: dict[tuple[tuple[int, int], int, int], Any] = {}
-_FWD_P4_CACHE: dict[tuple[tuple[int, int], int, int], Any] = {}
-_BWD_P4_CACHE: dict[tuple[tuple[int, int], int, int], Any] = {}
+_FWD_CACHE: dict[tuple[tuple[int, int], int, int, bool], Any] = {}
+_FWD_P4_CACHE: dict[tuple[tuple[int, int], int, int, bool], Any] = {}
+_BWD_P4_CACHE: dict[tuple[tuple[int, int], int, int, bool], Any] = {}
 _SM_COUNT_CACHE: dict[int, int] = {}
 
 _DEFAULT_PACK4_RATIO = 2.85
@@ -31,16 +31,19 @@ _MAX_PACK4_NUM_BLOCKS = 0x0FFFFFFE
 
 @dataclass(frozen=True)
 class QSAIndexedAttentionConfig:
-    """Explicit runtime configuration for Blackwell CuTeDSL block-indexed attention."""
+    """Explicit runtime configuration for Hopper/Blackwell CuTeDSL block-indexed attention."""
 
     pack4_mode: Literal["auto", "on", "off"] = "auto"
-    pack4_ratio: float = _DEFAULT_PACK4_RATIO
+    pack4_ratio: float | None = None
+    fp32_output_for_bwd: bool | None = None
 
     def __post_init__(self) -> None:
         if self.pack4_mode not in ("auto", "on", "off"):
             raise ValueError(f"Unsupported pack4_mode: {self.pack4_mode!r}; expected 'auto', 'on', or 'off'")
-        if not math.isfinite(self.pack4_ratio) or self.pack4_ratio < 1.0:
+        if self.pack4_ratio is not None and (not math.isfinite(self.pack4_ratio) or self.pack4_ratio < 1.0):
             raise ValueError(f"pack4_ratio must be finite and >= 1.0, got {self.pack4_ratio!r}")
+        if self.fp32_output_for_bwd is not None and not isinstance(self.fp32_output_for_bwd, bool):
+            raise ValueError(f"fp32_output_for_bwd must be bool or None, got {self.fp32_output_for_bwd!r}")
 
 
 def _device_index(device: torch.device) -> int:
@@ -85,7 +88,7 @@ def cutedsl_sm100_available() -> bool:
     return _CUTEDSL_READY
 
 
-def can_use_cutedsl_sm100_spec(
+def _can_use_cutedsl_common_spec(
     device: torch.device,
     dtype: torch.dtype,
     head_dim: int,
@@ -93,10 +96,10 @@ def can_use_cutedsl_sm100_spec(
     hq: int,
     hkv: int,
     *,
+    allowed_majors: tuple[int, ...],
     max_blocks_per_query: int | None = None,
     num_blocks: int | None = None,
 ) -> bool:
-    """Check whether the Blackwell CuTeDSL backend applies before building routing tensors."""
     if not (
         device.type == "cuda"
         and dtype == torch.bfloat16
@@ -110,9 +113,159 @@ def can_use_cutedsl_sm100_spec(
     ):
         return False
     arch = _device_arch(device)
-    if arch[0] != 10:
+    if arch[0] not in allowed_majors:
         return False
     return cutedsl_sm100_available()
+
+
+def can_use_cutedsl_qsa_spec(
+    device: torch.device,
+    dtype: torch.dtype,
+    head_dim: int,
+    block_size: int,
+    hq: int,
+    hkv: int,
+    *,
+    max_blocks_per_query: int | None = None,
+    num_blocks: int | None = None,
+) -> bool:
+    """Check whether the Hopper SM90 or Blackwell SM100/SM103 CuTeDSL backend applies."""
+    return _can_use_cutedsl_common_spec(
+        device,
+        dtype,
+        head_dim,
+        block_size,
+        hq,
+        hkv,
+        allowed_majors=(9, 10),
+        max_blocks_per_query=max_blocks_per_query,
+        num_blocks=num_blocks,
+    )
+
+
+def can_use_cutedsl_sm90_spec(
+    device: torch.device,
+    dtype: torch.dtype,
+    head_dim: int,
+    block_size: int,
+    hq: int,
+    hkv: int,
+    *,
+    max_blocks_per_query: int | None = None,
+    num_blocks: int | None = None,
+) -> bool:
+    """Check whether the Hopper SM90 CuTeDSL backend applies before building routing tensors."""
+    return _can_use_cutedsl_common_spec(
+        device,
+        dtype,
+        head_dim,
+        block_size,
+        hq,
+        hkv,
+        allowed_majors=(9,),
+        max_blocks_per_query=max_blocks_per_query,
+        num_blocks=num_blocks,
+    )
+
+
+def can_use_cutedsl_sm100_spec(
+    device: torch.device,
+    dtype: torch.dtype,
+    head_dim: int,
+    block_size: int,
+    hq: int,
+    hkv: int,
+    *,
+    max_blocks_per_query: int | None = None,
+    num_blocks: int | None = None,
+) -> bool:
+    """Check whether the Blackwell CuTeDSL backend applies before building routing tensors."""
+    return _can_use_cutedsl_common_spec(
+        device,
+        dtype,
+        head_dim,
+        block_size,
+        hq,
+        hkv,
+        allowed_majors=(10,),
+        max_blocks_per_query=max_blocks_per_query,
+        num_blocks=num_blocks,
+    )
+
+
+def _can_use_cutedsl_tensors(
+    q: Tensor,
+    k: Tensor,
+    v: Tensor,
+    block_size: int,
+    *,
+    spec_fn,
+    max_blocks_per_query: int | None = None,
+    num_blocks: int | None = None,
+) -> bool:
+    if not (
+        q.is_cuda
+        and k.is_cuda
+        and v.is_cuda
+        and q.device == k.device == v.device
+        and q.dtype == k.dtype == v.dtype
+        and q.ndim == k.ndim == v.ndim == 3
+        and k.shape == v.shape
+        and q.shape[-1] == k.shape[-1]
+    ):
+        return False
+    return spec_fn(
+        q.device,
+        q.dtype,
+        q.shape[-1],
+        block_size,
+        q.shape[1],
+        k.shape[1],
+        max_blocks_per_query=max_blocks_per_query,
+        num_blocks=num_blocks,
+    )
+
+
+def can_use_cutedsl_qsa(
+    q: Tensor,
+    k: Tensor,
+    v: Tensor,
+    block_size: int,
+    *,
+    max_blocks_per_query: int | None = None,
+    num_blocks: int | None = None,
+) -> bool:
+    """Check whether Hopper SM90 or Blackwell SM100/SM103 CuTeDSL backend applies to ``(q, k, v)``."""
+    return _can_use_cutedsl_tensors(
+        q,
+        k,
+        v,
+        block_size,
+        spec_fn=can_use_cutedsl_qsa_spec,
+        max_blocks_per_query=max_blocks_per_query,
+        num_blocks=num_blocks,
+    )
+
+
+def can_use_cutedsl_sm90(
+    q: Tensor,
+    k: Tensor,
+    v: Tensor,
+    block_size: int,
+    *,
+    max_blocks_per_query: int | None = None,
+    num_blocks: int | None = None,
+) -> bool:
+    """Check whether the Hopper SM90 CuTeDSL backend applies to ``(q, k, v)``."""
+    return _can_use_cutedsl_tensors(
+        q,
+        k,
+        v,
+        block_size,
+        spec_fn=can_use_cutedsl_sm90_spec,
+        max_blocks_per_query=max_blocks_per_query,
+        num_blocks=num_blocks,
+    )
 
 
 def can_use_cutedsl_sm100(
@@ -125,24 +278,12 @@ def can_use_cutedsl_sm100(
     num_blocks: int | None = None,
 ) -> bool:
     """Check whether the Blackwell CuTeDSL backend applies to ``(q, k, v)``."""
-    if not (
-        q.is_cuda
-        and k.is_cuda
-        and v.is_cuda
-        and q.device == k.device == v.device
-        and q.dtype == k.dtype == v.dtype
-        and q.ndim == k.ndim == v.ndim == 3
-        and k.shape == v.shape
-        and q.shape[-1] == k.shape[-1]
-    ):
-        return False
-    return can_use_cutedsl_sm100_spec(
-        q.device,
-        q.dtype,
-        q.shape[-1],
+    return _can_use_cutedsl_tensors(
+        q,
+        k,
+        v,
         block_size,
-        q.shape[1],
-        k.shape[1],
+        spec_fn=can_use_cutedsl_sm100_spec,
         max_blocks_per_query=max_blocks_per_query,
         num_blocks=num_blocks,
     )
@@ -227,87 +368,161 @@ def _get_compiled_union(arch: tuple[int, int]):
     return fn
 
 
-def _get_compiled_forward(arch: tuple[int, int], hq: int, hkv: int):
-    key = (arch, hq, hkv)
+def _get_compiled_forward(arch: tuple[int, int], hq: int, hkv: int, *, save_fp32_out: bool = False):
+    use_fp32 = bool(save_fp32_out) if arch[0] == 9 else False
+    key = (arch, hq, hkv, use_fp32)
     fn = _FWD_CACHE.get(key)
     if fn is not None:
         return fn
-    from miles.kernels.attention.qsa.cute._sm100_kernels import MilesBlockForwardSM100, cute
+    if arch[0] == 9:
+        from miles.kernels.attention.qsa.cute._sm90_kernels import MilesBlockForwardSM90 as FwdCls, cute
 
-    BF16, F32, I32, f3d, f2d, f1d, stream = _fake_tensors(cute)
-    sym_t, sym_s, sym_g, sym_mcap, sym_nb = (cute.sym_int(symbol=s) for s in ("T", "S", "G", "MCAP", "NB"))
-    fn = cute.compile(
-        MilesBlockForwardSM100(hq, hkv).forward,
-        f3d(BF16, sym_t, hq),
-        f3d(BF16, sym_s, hkv),
-        f3d(BF16, sym_s, hkv),
-        f2d(I32, sym_g, sym_mcap),
-        f1d(I32, sym_g),
-        f1d(I32, sym_nb),
-        f1d(I32, sym_nb),
-        f1d(I32, sym_t),
-        f1d(I32, sym_t),
-        f3d(BF16, sym_t, hq),
-        f2d(F32, sym_t, hq),
-        f2d(F32, sym_t, hq),
-        f1d(I32, sym_g),
-        f1d(I32, 1),
-        F32(0.0625 * math.log2(math.e)),
-        I32(0),
-        stream,
-        options="--enable-tvm-ffi",
-    )
+        BF16, F32, I32, f3d, f2d, f1d, stream = _fake_tensors(cute)
+        sym_t, sym_tf32, sym_s, sym_g, sym_mcap, sym_nb = (
+            cute.sym_int(symbol=s) for s in ("T", "TF32", "S", "G", "MCAP", "NB")
+        )
+        fn = cute.compile(
+            FwdCls(hq, hkv, save_fp32_out=use_fp32).forward,
+            f3d(BF16, sym_t, hq),
+            f3d(BF16, sym_s, hkv),
+            f3d(BF16, sym_s, hkv),
+            f2d(I32, sym_g, sym_mcap),
+            f1d(I32, sym_g),
+            f1d(I32, sym_nb),
+            f1d(I32, sym_nb),
+            f1d(I32, sym_t),
+            f1d(I32, sym_t),
+            f3d(BF16, sym_t, hq),
+            f3d(F32, sym_tf32, hq),
+            f2d(F32, sym_t, hq),
+            f2d(F32, sym_t, hq),
+            f1d(I32, sym_g),
+            f1d(I32, 1),
+            F32(0.0625 * math.log2(math.e)),
+            I32(0),
+            stream,
+            options="--enable-tvm-ffi",
+        )
+    else:
+        from miles.kernels.attention.qsa.cute._sm100_kernels import MilesBlockForwardSM100 as FwdCls, cute
+
+        BF16, F32, I32, f3d, f2d, f1d, stream = _fake_tensors(cute)
+        sym_t, sym_s, sym_g, sym_mcap, sym_nb = (cute.sym_int(symbol=s) for s in ("T", "S", "G", "MCAP", "NB"))
+        fn = cute.compile(
+            FwdCls(hq, hkv).forward,
+            f3d(BF16, sym_t, hq),
+            f3d(BF16, sym_s, hkv),
+            f3d(BF16, sym_s, hkv),
+            f2d(I32, sym_g, sym_mcap),
+            f1d(I32, sym_g),
+            f1d(I32, sym_nb),
+            f1d(I32, sym_nb),
+            f1d(I32, sym_t),
+            f1d(I32, sym_t),
+            f3d(BF16, sym_t, hq),
+            f2d(F32, sym_t, hq),
+            f2d(F32, sym_t, hq),
+            f1d(I32, sym_g),
+            f1d(I32, 1),
+            F32(0.0625 * math.log2(math.e)),
+            I32(0),
+            stream,
+            options="--enable-tvm-ffi",
+        )
     _FWD_CACHE[key] = fn
     return fn
 
 
-def _get_compiled_forward_pack4(arch: tuple[int, int], hq: int, hkv: int):
-    key = (arch, hq, hkv)
+def _get_compiled_forward_pack4(arch: tuple[int, int], hq: int, hkv: int, *, save_fp32_out: bool = False):
+    use_fp32 = bool(save_fp32_out) if arch[0] == 9 else False
+    key = (arch, hq, hkv, use_fp32)
     fn = _FWD_P4_CACHE.get(key)
     if fn is not None:
         return fn
-    from miles.kernels.attention.qsa.cute._sm100_kernels import MilesBlockForwardPack4SM100, cute
+    if arch[0] == 9:
+        from miles.kernels.attention.qsa.cute._sm90_kernels import MilesBlockForwardPack4SM90 as FwdP4Cls, cute
 
-    BF16, F32, I32, f3d, f2d, f1d, stream = _fake_tensors(cute)
-    sym_t, sym_s, sym_g, sym_mcap, sym_nb = (cute.sym_int(symbol=s) for s in ("T", "S", "G", "MCAP", "NB"))
-    fn = cute.compile(
-        MilesBlockForwardPack4SM100(hq, hkv).forward,
-        f3d(BF16, sym_t, hq),
-        f3d(BF16, sym_s, hkv),
-        f3d(BF16, sym_s, hkv),
-        f2d(I32, sym_g, sym_mcap),
-        f1d(I32, sym_g),
-        f1d(I32, sym_nb),
-        f1d(I32, sym_nb),
-        f1d(I32, sym_t),
-        f1d(I32, sym_t),
-        f3d(BF16, sym_t, hq),
-        f2d(F32, sym_t, hq),
-        f2d(F32, sym_t, hq),
-        F32(0.0625 * math.log2(math.e)),
-        I32(-1),
-        stream,
-        options="--enable-tvm-ffi",
-    )
+        BF16, F32, I32, f3d, f2d, f1d, stream = _fake_tensors(cute)
+        sym_t, sym_tf32, sym_s, sym_g, sym_mcap, sym_nb = (
+            cute.sym_int(symbol=s) for s in ("T", "TF32", "S", "G", "MCAP", "NB")
+        )
+        fn = cute.compile(
+            FwdP4Cls(hq, hkv, save_fp32_out=use_fp32).forward,
+            f3d(BF16, sym_t, hq),
+            f3d(BF16, sym_s, hkv),
+            f3d(BF16, sym_s, hkv),
+            f2d(I32, sym_g, sym_mcap),
+            f1d(I32, sym_g),
+            f1d(I32, sym_nb),
+            f1d(I32, sym_nb),
+            f1d(I32, sym_t),
+            f1d(I32, sym_t),
+            f3d(BF16, sym_t, hq),
+            f3d(F32, sym_tf32, hq),
+            f2d(F32, sym_t, hq),
+            f2d(F32, sym_t, hq),
+            F32(0.0625 * math.log2(math.e)),
+            I32(-1),
+            stream,
+            options="--enable-tvm-ffi",
+        )
+    else:
+        from miles.kernels.attention.qsa.cute._sm100_kernels import MilesBlockForwardPack4SM100 as FwdP4Cls, cute
+
+        BF16, F32, I32, f3d, f2d, f1d, stream = _fake_tensors(cute)
+        sym_t, sym_s, sym_g, sym_mcap, sym_nb = (cute.sym_int(symbol=s) for s in ("T", "S", "G", "MCAP", "NB"))
+        fn = cute.compile(
+            FwdP4Cls(hq, hkv).forward,
+            f3d(BF16, sym_t, hq),
+            f3d(BF16, sym_s, hkv),
+            f3d(BF16, sym_s, hkv),
+            f2d(I32, sym_g, sym_mcap),
+            f1d(I32, sym_g),
+            f1d(I32, sym_nb),
+            f1d(I32, sym_nb),
+            f1d(I32, sym_t),
+            f1d(I32, sym_t),
+            f3d(BF16, sym_t, hq),
+            f2d(F32, sym_t, hq),
+            f2d(F32, sym_t, hq),
+            F32(0.0625 * math.log2(math.e)),
+            I32(-1),
+            stream,
+            options="--enable-tvm-ffi",
+        )
     _FWD_P4_CACHE[key] = fn
     return fn
 
 
-def _get_compiled_backward_pack4(arch: tuple[int, int], hq: int, hkv: int):
-    key = (arch, hq, hkv)
+def _get_compiled_backward_pack4(arch: tuple[int, int], hq: int, hkv: int, *, o_is_fp32: bool = False):
+    use_fp32 = bool(o_is_fp32) if arch[0] == 9 else False
+    key = (arch, hq, hkv, use_fp32)
     fn = _BWD_P4_CACHE.get(key)
     if fn is not None:
         return fn
-    from miles.kernels.attention.qsa.cute._sm100_kernels import MilesBlockBackwardPack4SM100, cute
+    if arch[0] == 9:
+        from miles.kernels.attention.qsa.cute._sm90_kernels import MilesBlockBackwardPack4SM90 as BwdP4Cls, cute
+
+        bwd_impl = BwdP4Cls(hq, hkv, o_is_fp32=use_fp32)
+    else:
+        from miles.kernels.attention.qsa.cute._sm100_kernels import MilesBlockBackwardPack4SM100 as BwdP4Cls, cute
+
+        bwd_impl = BwdP4Cls(hq, hkv)
 
     BF16, F32, I32, f3d, f2d, f1d, stream = _fake_tensors(cute)
     sym_t, sym_s, sym_g, sym_mcap, sym_nb = (cute.sym_int(symbol=s) for s in ("T", "S", "G", "MCAP", "NB"))
+    o_dtype = F32 if use_fp32 else BF16
+    dkv_fake = (
+        cute.runtime.make_fake_tensor(F32, (hkv, sym_s, 256), (sym_s * 256, 256, 1), assumed_align=16)
+        if arch[0] == 9
+        else f3d(F32, sym_s, hkv)
+    )
     fn = cute.compile(
-        MilesBlockBackwardPack4SM100(hq, hkv).backward,
+        bwd_impl.backward,
         f3d(BF16, sym_t, hq),
         f3d(BF16, sym_s, hkv),
         f3d(BF16, sym_s, hkv),
-        f3d(BF16, sym_t, hq),
+        f3d(o_dtype, sym_t, hq),
         f3d(BF16, sym_t, hq),
         f2d(I32, sym_g, sym_mcap),
         f1d(I32, sym_g),
@@ -318,8 +533,8 @@ def _get_compiled_backward_pack4(arch: tuple[int, int], hq: int, hkv: int):
         f2d(F32, sym_t, hq),
         f2d(F32, sym_t, hq),
         f3d(BF16, sym_t, hq),
-        f3d(F32, sym_s, hkv),
-        f3d(F32, sym_s, hkv),
+        dkv_fake,
+        dkv_fake,
         F32(0.0625),
         F32(0.0625 * math.log2(math.e)),
         stream,
@@ -343,7 +558,16 @@ def build_pack4_union(
     """Build sorted, deduplicated 4-query union tables and compact fallback queue on GPU."""
     t_len, m_blk = blk_ids.shape
     num_groups = (t_len + 3) // 4
-    pack_thresh = max(int(m_blk * config.pack4_ratio), 16) if config.pack4_mode == "auto" else -1
+    if config.pack4_mode == "auto":
+        if config.pack4_ratio is not None:
+            pack_thresh = max(int(m_blk * config.pack4_ratio), 16)
+        elif arch[0] == 9:
+            # On Hopper SM90, M64 Pack4 beats 1Q/CTA across all union ratios <= 4x.
+            pack_thresh = -1
+        else:
+            pack_thresh = max(int(m_blk * _DEFAULT_PACK4_RATIO), 16)
+    else:
+        pack_thresh = -1
     dev = blk_ids.device
     union_entries = torch.empty((num_groups, 4 * m_blk), device=dev, dtype=torch.int32)
     group_counts = torch.empty((num_groups,), device=dev, dtype=torch.int32)
@@ -377,11 +601,14 @@ def cutedsl_sm100_forward(
     scale: float,
     *,
     config: QSAIndexedAttentionConfig | None = None,
+    out_fp32: Tensor | None = None,
 ) -> tuple[Tensor, Tensor, Tensor, Tensor, Tensor]:
-    """Run Blackwell CuTeDSL forward.
+    """Run Hopper SM90 / Blackwell SM100 CuTeDSL forward.
 
     Returns ``(out [T, Hq, 256] bf16, row_max [T, Hq] fp32, inv_denom [T, Hq] fp32,
-    union_entries [G, 4*M_blk] int32, group_counts [G] int32)``.
+    union_entries [G, 4*M_blk] int32, group_counts [G] int32)``. On Hopper SM90, if a
+    contiguous FP32 ``out_fp32 [T, Hq, 256]`` buffer is supplied, the forward epilogue
+    writes the unrounded FP32 output directly in parallel with ``out`` for backward delta.
     """
     cfg = config if config is not None else QSAIndexedAttentionConfig()
     _validate_routing_tensors(q, blk_ids, blk_first, blk_last, lo, hi)
@@ -405,6 +632,8 @@ def cutedsl_sm100_forward(
     m_blk, nb = blk_c.shape[1], bf_c.numel()
     if t_len == 0 or skv == 0 or nb == 0 or m_blk == 0:
         out.zero_()
+        if out_fp32 is not None:
+            out_fp32.zero_()
         row_max.fill_(float("-inf"))
         inv_denom.zero_()
         empty_u = torch.empty((0, 0), device=qc.device, dtype=torch.int32)
@@ -413,28 +642,123 @@ def cutedsl_sm100_forward(
 
     scale_log2 = float(scale * math.log2(math.e))
     arch = _device_arch(qc.device)
+    save_fp32_out = arch[0] == 9 and out_fp32 is not None
+    if save_fp32_out:
+        if (
+            out_fp32.device != qc.device
+            or out_fp32.dtype != torch.float32
+            or out_fp32.shape != (t_len, hq, dim)
+            or not out_fp32.is_contiguous()
+            or (out_fp32.data_ptr() % 16) != 0
+        ):
+            raise ValueError("out_fp32 must be contiguous 16B-aligned float32 matching q.shape on q.device")
+    out_fp32_arg = (
+        out_fp32
+        if save_fp32_out
+        else (torch.empty((1, hq, dim), device=qc.device, dtype=torch.float32) if arch[0] == 9 else None)
+    )
     with torch.cuda.device(qc.device):
         union_entries, group_counts, fallback_groups, fallback_count, pack_thresh = build_pack4_union(
             blk_c, bf_c, bl_c, lo_c, hi_c, skv, arch=arch, config=cfg
         )
         if cfg.pack4_mode != "off":
-            _get_compiled_forward_pack4(arch, hq, hkv)(
-                qc,
-                kc,
-                vc,
-                union_entries,
-                group_counts,
-                bf_c,
-                bl_c,
-                lo_c,
-                hi_c,
-                out,
-                row_max,
-                inv_denom,
-                scale_log2,
-                int(pack_thresh),
-            )
-            if cfg.pack4_mode == "auto":
+            if arch[0] == 9:
+                _get_compiled_forward_pack4(arch, hq, hkv, save_fp32_out=save_fp32_out)(
+                    qc,
+                    kc,
+                    vc,
+                    union_entries,
+                    group_counts,
+                    bf_c,
+                    bl_c,
+                    lo_c,
+                    hi_c,
+                    out,
+                    out_fp32_arg,
+                    row_max,
+                    inv_denom,
+                    scale_log2,
+                    int(pack_thresh),
+                )
+            else:
+                _get_compiled_forward_pack4(arch, hq, hkv)(
+                    qc,
+                    kc,
+                    vc,
+                    union_entries,
+                    group_counts,
+                    bf_c,
+                    bl_c,
+                    lo_c,
+                    hi_c,
+                    out,
+                    row_max,
+                    inv_denom,
+                    scale_log2,
+                    int(pack_thresh),
+                )
+            if cfg.pack4_mode == "auto" and pack_thresh >= 0:
+                if arch[0] == 9:
+                    _get_compiled_forward(arch, hq, hkv, save_fp32_out=save_fp32_out)(
+                        qc,
+                        kc,
+                        vc,
+                        union_entries,
+                        group_counts,
+                        bf_c,
+                        bl_c,
+                        lo_c,
+                        hi_c,
+                        out,
+                        out_fp32_arg,
+                        row_max,
+                        inv_denom,
+                        fallback_groups,
+                        fallback_count,
+                        scale_log2,
+                        _get_sm_count(qc.device) * 3,
+                    )
+                else:
+                    _get_compiled_forward(arch, hq, hkv)(
+                        qc,
+                        kc,
+                        vc,
+                        union_entries,
+                        group_counts,
+                        bf_c,
+                        bl_c,
+                        lo_c,
+                        hi_c,
+                        out,
+                        row_max,
+                        inv_denom,
+                        fallback_groups,
+                        fallback_count,
+                        scale_log2,
+                        _get_sm_count(qc.device) * 3,
+                    )
+        else:
+            if arch[0] == 9:
+                _get_compiled_forward(arch, hq, hkv, save_fp32_out=save_fp32_out)(
+                    qc,
+                    kc,
+                    vc,
+                    union_entries,
+                    group_counts,
+                    bf_c,
+                    bl_c,
+                    lo_c,
+                    hi_c,
+                    out,
+                    out_fp32_arg,
+                    row_max,
+                    inv_denom,
+                    fallback_groups,
+                    fallback_count,
+                    scale_log2,
+                    0,
+                )
+            else:
                 _get_compiled_forward(arch, hq, hkv)(
                     qc,
                     kc,
@@ -451,27 +775,8 @@ def cutedsl_sm100_forward(
                     fallback_groups,
                     fallback_count,
                     scale_log2,
-                    _get_sm_count(qc.device) * 3,
+                    0,
                 )
-        else:
-            _get_compiled_forward(arch, hq, hkv)(
-                qc,
-                kc,
-                vc,
-                union_entries,
-                group_counts,
-                bf_c,
-                bl_c,
-                lo_c,
-                hi_c,
-                out,
-                row_max,
-                inv_denom,
-                fallback_groups,
-                fallback_count,
-                scale_log2,
-                0,
-            )
     return out, row_max, inv_denom, union_entries, group_counts
 
 
@@ -496,18 +801,26 @@ def cutedsl_sm100_backward(
     skv, hkv, _ = k.shape
     if dim != 256:
         raise ValueError(f"Expected head_dim=256, got {dim}")
+    arch = _device_arch(q.device)
     dq = torch.empty(t_len, hq, dim, device=q.device, dtype=q.dtype)
-    dk_fp32 = torch.zeros(skv, hkv, dim, device=q.device, dtype=torch.float32)
-    dv_fp32 = torch.zeros(skv, hkv, dim, device=q.device, dtype=torch.float32)
+    if arch[0] == 9:
+        dk_fp32 = torch.zeros(hkv, skv, dim, device=q.device, dtype=torch.float32)
+        dv_fp32 = torch.zeros(hkv, skv, dim, device=q.device, dtype=torch.float32)
+    else:
+        dk_fp32 = torch.zeros(skv, hkv, dim, device=q.device, dtype=torch.float32)
+        dv_fp32 = torch.zeros(skv, hkv, dim, device=q.device, dtype=torch.float32)
 
     if t_len == 0 or skv == 0 or blk_first.numel() == 0 or union_entries.numel() == 0:
         dq.zero_()
-        return dq, dk_fp32.to(k.dtype), dv_fp32.to(v.dtype)
+        dk_out = torch.zeros(skv, hkv, dim, device=q.device, dtype=k.dtype)
+        dv_out = torch.zeros(skv, hkv, dim, device=q.device, dtype=v.dtype)
+        return dq, dk_out, dv_out
 
     qc = _ensure_aligned_contiguous(q, 16)
     kc = _ensure_aligned_contiguous(k, 16)
     vc = _ensure_aligned_contiguous(v, 16)
-    oc = _ensure_aligned_contiguous(o, 16)
+    o_is_fp32 = arch[0] == 9 and o.dtype == torch.float32
+    oc = _ensure_aligned_contiguous(o if o_is_fp32 else o.to(qc.dtype), 16)
     doc = _ensure_aligned_contiguous(do.to(qc.dtype), 16)
     ue_c = _ensure_aligned_contiguous(union_entries, 4)
     gc_c = _ensure_aligned_contiguous(group_counts, 4)
@@ -520,9 +833,8 @@ def cutedsl_sm100_backward(
 
     scale_f = float(scale)
     scale_log2 = float(scale * math.log2(math.e))
-    arch = _device_arch(qc.device)
     with torch.cuda.device(qc.device):
-        _get_compiled_backward_pack4(arch, hq, hkv)(
+        _get_compiled_backward_pack4(arch, hq, hkv, o_is_fp32=o_is_fp32)(
             qc,
             kc,
             vc,
@@ -542,4 +854,16 @@ def cutedsl_sm100_backward(
             scale_f,
             scale_log2,
         )
+    if arch[0] == 9:
+        dk_out = torch.empty(skv, hkv, dim, device=q.device, dtype=k.dtype)
+        dv_out = torch.empty(skv, hkv, dim, device=q.device, dtype=v.dtype)
+        dk_out.copy_(dk_fp32.transpose(0, 1))
+        dv_out.copy_(dv_fp32.transpose(0, 1))
+        return dq, dk_out, dv_out
     return dq, dk_fp32.to(k.dtype), dv_fp32.to(v.dtype)
+
+
+cutedsl_qsa_forward = cutedsl_sm100_forward
+cutedsl_qsa_backward = cutedsl_sm100_backward
+cutedsl_sm90_forward = cutedsl_sm100_forward
+cutedsl_sm90_backward = cutedsl_sm100_backward

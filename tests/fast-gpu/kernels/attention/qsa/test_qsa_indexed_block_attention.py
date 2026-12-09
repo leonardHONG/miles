@@ -6,7 +6,7 @@ register_cuda_ci(
     est_time=180,
     suite="stage-c-4-gpu-b200",
     labels=["precision"],
-    hardware=["blackwell"],
+    hardware=["hopper", "blackwell"],
     num_gpus=1,
 )
 
@@ -19,8 +19,8 @@ import torch  # noqa: E402
 pytestmark = [
     pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA required"),
     pytest.mark.skipif(
-        not (torch.cuda.is_available() and torch.cuda.get_device_capability()[0] == 10),
-        reason="Blackwell SM100/SM103 GPU required",
+        not (torch.cuda.is_available() and torch.cuda.get_device_capability()[0] in (9, 10)),
+        reason="Hopper SM90 or Blackwell SM100/SM103 GPU required",
     ),
 ]
 
