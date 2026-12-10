@@ -1092,3 +1092,151 @@ def qsa_indexer_rope(
             num_warps=num_warps,
         )
     return out
+
+
+@triton.jit
+def _fused_block_ids_to_indexed_kernel(
+    BLK_IDS,
+    POS,
+    ROWS,
+    TOK_BLK_START,
+    TOK_START,
+    OUT_BLK,
+    OUT_LO,
+    OUT_HI,
+    stride_in,
+    stride_out,
+    T,
+    K,
+    num_rows,
+    RATIO: tl.constexpr,
+    BK: tl.constexpr,
+):
+    """Single-pass conversion of sequence-local block IDs [T, K] -> global_blocks [T, K+1], lo [T], hi [T]."""
+    pid_t = tl.program_id(0).to(tl.int64)
+    pid_c = tl.program_id(1).to(tl.int64)
+    if pid_t >= T:
+        return
+    row = tl.load(ROWS + pid_t).to(tl.int64)
+    i32_max = 2147483647
+    row_ok = (row >= 0) & (row < num_rows) & (row <= i32_max)
+    safe_row = tl.where(row_ok, row, 0)
+    pos = tl.load(POS + pid_t).to(tl.int64)
+    blk_base = tl.load(TOK_BLK_START + safe_row, mask=row_ok, other=0).to(tl.int64)
+    tok_base = tl.load(TOK_START + safe_row, mask=row_ok, other=0).to(tl.int64)
+    bounds_ok = row_ok & (tok_base >= 0) & (tok_base <= i32_max)
+    if pid_c == 0:
+        lo_val = tl.where(bounds_ok, tok_base, 0).to(tl.int32)
+        hi_val = tl.where(bounds_ok, row, -1).to(tl.int32)
+        tl.store(OUT_LO + pid_t, lo_val)
+        tl.store(OUT_HI + pid_t, hi_val)
+    pos_ok = bounds_ok & (pos >= 0)
+    complete = tl.where(pos_ok, (pos + 1) // RATIO, 0)
+    offs_c = pid_c * BK + tl.arange(0, BK).to(tl.int64)
+    in_k = offs_c < K
+    is_tail = offs_c == K
+    in_out = offs_c <= K
+    b = tl.load(BLK_IDS + pid_t * stride_in + offs_c, mask=in_k, other=-1).to(tl.int64)
+    gb_k = blk_base + b
+    gb_t = blk_base + complete
+    valid_k = pos_ok & in_k & (b >= 0) & (b < complete) & (gb_k >= 0) & (gb_k <= i32_max)
+    valid_tail = pos_ok & is_tail & (((pos + 1) % RATIO) != 0) & (gb_t >= 0) & (gb_t <= i32_max)
+    val = tl.where(valid_k, gb_k, tl.where(valid_tail, gb_t, -1))
+    tl.store(OUT_BLK + pid_t * stride_out + offs_c, val.to(tl.int32), mask=in_out)
+
+
+def qsa_block_ids_to_indexed_form(
+    block_ids: Tensor,
+    positions: Tensor,
+    rows: Tensor,
+    token_block_start: Tensor,
+    token_start: Tensor,
+    ratio: int,
+) -> tuple[Tensor, Tensor, Tensor]:
+    """Convert sequence-local ``block_ids [T, K]`` into ``(global_blocks [T, K+1], lo [T], hi [T])`` int32."""
+    if ratio <= 0:
+        raise ValueError(f"ratio must be positive, got {ratio}")
+    _require_same_device(
+        block_ids,
+        ("positions", positions),
+        ("rows", rows),
+        ("token_block_start", token_block_start),
+        ("token_start", token_start),
+    )
+    if block_ids.ndim != 2:
+        raise ValueError(f"Expected 2D block_ids [T, K], got {tuple(block_ids.shape)}")
+    t_len, k_len = block_ids.shape
+    if positions.shape != (t_len,) or rows.shape != (t_len,):
+        raise ValueError(
+            f"Expected positions/rows shape ({t_len},), got {tuple(positions.shape)} and {tuple(rows.shape)}"
+        )
+    if token_block_start.ndim != 1 or token_start.shape != token_block_start.shape:
+        raise ValueError(
+            f"Expected matching 1D token_block_start/token_start, got "
+            f"{tuple(token_block_start.shape)} and {tuple(token_start.shape)}"
+        )
+    device = block_ids.device
+    if t_len == 0:
+        return (
+            torch.empty((0, k_len + 1), dtype=torch.int32, device=device),
+            torch.empty((0,), dtype=torch.int32, device=device),
+            torch.empty((0,), dtype=torch.int32, device=device),
+        )
+    if not block_ids.is_cuda:
+        i32_max = 0x7FFFFFFF
+        num_rows = token_block_start.shape[0]
+        row_l = rows.to(torch.int64)
+        row_ok = (row_l >= 0) & (row_l < num_rows) & (row_l <= i32_max)
+        safe_row = row_l.clamp(0, max(num_rows - 1, 0))
+        pos_l = positions.to(torch.int64)
+        if num_rows > 0:
+            blk_base = torch.where(row_ok, token_block_start[safe_row].to(torch.int64), 0)
+            tok_base = torch.where(row_ok, token_start[safe_row].to(torch.int64), 0)
+        else:
+            blk_base = torch.zeros(t_len, dtype=torch.int64, device=device)
+            tok_base = torch.zeros(t_len, dtype=torch.int64, device=device)
+        bounds_ok = row_ok & (tok_base >= 0) & (tok_base <= i32_max)
+        pos_ok = bounds_ok & (pos_l >= 0)
+        complete = torch.where(pos_ok, (pos_l + 1) // ratio, 0)
+        b_l = block_ids.to(torch.int64)
+        gb_k = blk_base.unsqueeze(1) + b_l
+        valid_k = pos_ok.unsqueeze(1) & (b_l >= 0) & (b_l < complete.unsqueeze(1)) & (gb_k >= 0) & (gb_k <= i32_max)
+        global_k = torch.where(valid_k, gb_k, -1)
+        gb_t = blk_base + complete
+        has_tail = pos_ok & (((pos_l + 1) % ratio) != 0) & (gb_t >= 0) & (gb_t <= i32_max)
+        tail_blk = torch.where(has_tail, gb_t, -1).unsqueeze(1)
+        out_blk = torch.cat([global_k, tail_blk], dim=1).to(torch.int32)
+        out_lo = torch.where(bounds_ok, tok_base, 0).to(torch.int32)
+        out_hi = torch.where(bounds_ok, row_l, -1).to(torch.int32)
+        return out_blk, out_lo, out_hi
+
+    out_blk = torch.empty((t_len, k_len + 1), dtype=torch.int32, device=device)
+    out_lo = torch.empty((t_len,), dtype=torch.int32, device=device)
+    out_hi = torch.empty((t_len,), dtype=torch.int32, device=device)
+    bc = block_ids.contiguous()
+    pc = positions.contiguous()
+    rc = rows.contiguous()
+    tbs = token_block_start.contiguous()
+    ts = token_start.contiguous()
+    bk = 256 if k_len + 1 >= 256 else max(triton.next_power_of_2(k_len + 1), 32)
+    grid = (t_len, triton.cdiv(k_len + 1, bk))
+    with torch.cuda.device(device):
+        _fused_block_ids_to_indexed_kernel[grid](
+            bc,
+            pc,
+            rc,
+            tbs,
+            ts,
+            out_blk,
+            out_lo,
+            out_hi,
+            bc.stride(0),
+            out_blk.stride(0),
+            t_len,
+            k_len,
+            tbs.shape[0],
+            RATIO=ratio,
+            BK=bk,
+            num_warps=4,
+        )
+    return out_blk, out_lo, out_hi

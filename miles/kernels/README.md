@@ -7,7 +7,7 @@ attention/
   dsa/             sparse_attention · lightning_indexer · indexer_logits[_sbhd] · indexer_topk_scores · kpool · topk
     tilelang/      one indexer + sparse attention pair; RoPE tail and attention sink are compile-time parameters
     triton/        indexer scores on tensor-core MMA (wgmma / tcgen05); IndexerConfig picks it per arch
-  qsa/             qsa_sparse_attention · qsa_block_sparse_attention · qsa_indexed_block_attention · qsa_indexer_{rmsnorm,compress_keys_packed,rope,rmsnorm_rope,compress_norm_rope_k,score,ragged_topk}
+  qsa/             qsa_sparse_attention · qsa_block_sparse_attention · qsa_indexed_block_attention · qsa_block_ids_to_indexed_form · qsa_indexer_{rmsnorm,compress_keys_packed,rope,rmsnorm_rope,compress_norm_rope_k,score,ragged_topk}
     cute/          Blackwell SM100/SM103 CuTeDSL packingQ=4 block-indexed attention kernels
 embedding/         gather_ple_rows · ple_gate_conv
 hyper_connection/  hc: hc_mix_inject · hc_combine    mhc: mhc_mix · mhc_aggregate
